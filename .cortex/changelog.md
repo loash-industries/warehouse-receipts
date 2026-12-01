@@ -1,3 +1,7 @@
+## 2026-12-01 — rewrite warehouse_receipts for world-contracts v1 (Cycle 8)
+
+Rewrote the package from scratch against evefrontier/world-contracts PR #336 @ 7593c24 (ADR 0007 access control), replacing the StorageUnit / OwnerCap / open-inventory extension model. `receipt::create_vault` takes the hub structure's AccessCap, enables owner actions `wr_deposit` and `wr_redeem`, sets policy rules so cargo moves only through them and anyone can refuel, parks the cap on the shared `VaultConfig`, and returns a `PendingVault` plus a new `OperatorCap` for hub-operator registration. One vault per entity via a derived `VaultRegistry` (TRIEX-160). Receipt `asset_id` is `(variant_id << 32) | type_id`; `deposit_for_receipt` takes an `Item` and `redeem_receipt` returns one (no `to_ssu_owner`). New `upkeep` (anyone powers a vault back on; operator switches it off and points power permissions at a manifest, never cargo) and `port` (`check_in` / `check_out` between a docked ship and the vault). Events keyed by `entity_id` + `VariantKey`. Removed the cycle-7 Published.toml record, environments are dev/test/uat with multicoin mapped via dep-replacements, and CI builds with `--build-env test`. 9 Move unit tests pass.
+
 ## 2026-11-06 — CI pinned by SHA (DEVOPS-30)
 
 Every `uses:` in `ci.yml` and `cortex-ingest.yaml` is pinned to a full commit SHA with the version in a comment (public-workflows v0.3.0 for cortex-ingest), and the CI checkout no longer persists credentials.

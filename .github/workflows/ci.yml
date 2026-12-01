@@ -25,9 +25,9 @@ jobs:
       - name: Show Sui version
         run: sui --version || true
       - name: Build
-        run: cd packages/contracts && sui move build
+        run: cd packages/contracts && sui move build --build-env test
       - name: Test
-        run: cd packages/contracts && sui move test
+        run: cd packages/contracts && sui move test --build-env test
   
   move-formatter:
     name: Check Move files formatting

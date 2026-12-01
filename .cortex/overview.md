@@ -1,48 +1,57 @@
 # warehouse-receipts
 
-SUI Move smart contract extension for EVE Frontier World Storage Units that converts deposited items into tradeable bearer tokens using MultiCoin.
+SUI Move package for EVE Frontier that turns items locked in a hub structure's inventory into tradeable bearer tokens using MultiCoin.
 
 ## Core Capabilities
 
-**Warehouse Receipt Minting** — Players deposit items from their owned inventory into an extension-controlled open inventory and receive a `multicoin::Balance` receipt in return. Receipts are standard MultiCoin balance objects — splittable, joinable, transferable, and tradeable.
+**Vault Creation** — A hub's owner hands the structure's owner cap (`AccessCap`) to a new vault in one transaction. `create_vault` enables exactly two owner actions on the structure (`wr_deposit`, `wr_redeem`), sets its ADR 0007 access policy so cargo moves only through those two actions, lets anyone refuel, and parks the cap on the shared `VaultConfig`. It returns a `PendingVault`, which downstream Move calls (hub operator registration) can read before `share_vault`, and an `OperatorCap` for whoever runs the hub.
 
-**Receipt Redemption** — Anyone holding a receipt can redeem it to withdraw the underlying items from the exact Storage Unit it was minted at. The redeemer does not need to be the original depositor.
+**Warehouse Receipt Minting** — `deposit_for_receipt` takes an `Item` from an entity docked with the hub, locks it in the vault's inventory, and mints a `multicoin::Balance` for exactly its variant and quantity. Receipts are splittable, joinable, transferable and tradeable.
 
-**Vault Initialization** — SSU owners perform a one-time setup: authorize the extension, freeze it (preventing revocation), and call `initialize_vault` to create the shared `Collection` + `VaultConfig`. To act on the new vault in the same PTB (e.g. register a hub operator), use the two-phase form instead: `new_vault` returns a `PendingVault` that downstream Move functions can read, and `share_vault` shares it before the transaction ends.
+**Receipt Redemption** — Anyone holding a receipt can burn it with `redeem_receipt` and get the `Item` back, which must go into an entity docked with the hub in the same transaction. `port::check_in` / `port::check_out` do both sides for a player's own docked ship.
+
+**Upkeep** — Anyone can switch a vault's power back on (`upkeep`) and refuel it, so receipts stay redeemable if the operator disappears. Only the `OperatorCap` holder can switch power off or let a manifest of characters run the hub's power.
 
 ## Architecture
 
 - **Framework**: SUI Move (edition 2024)
-- **Dependencies**: `world` (EVE Frontier world-contracts), `multicoin` (Algorithmic-Warfare)
-- **Packages**: `warehouse_receipts` (main), `tribal_vault` (tribal use-case variant)
+- **Dependencies**: world-contracts v1 `core`, `inventory`, `power`, `variant` (EVE Frontier; pinned to evefrontier/world-contracts PR #336 @ `7593c24` until it merges), `multicoin` (Algorithmic-Warfare, mapped across envs with `[dep-replacements]`)
+- **Packages**: `warehouse_receipts` (main, cycle 8), `tribal_vault` (cycle-7 tribal variant on the old `world` package, not deployed)
+- **Build**: `sui move test --build-env test` (environments `dev`, `test`, `uat`, matching world-contracts)
+- **Trust that remains**: the game admin (can re-mint the structure's cap, uninstall or migrate the inventory, delete the entity) and whoever can upgrade this package. A vault must never get a main manifest or the open switch: both would let others bridge its items out to the game.
 
 ## Key Modules
 
 | Module | Visibility | Purpose |
 |--------|-----------|---------|
-| `receipt` | `public` | User-facing: vault init, deposit, redeem |
-| `vault` | `public(package)` | Internal custody: wraps MultiCoin mint/burn behind `VaultConfig` |
+| `receipt` | `public` | Vault creation, deposit, redeem, solvency view |
+| `vault` | mixed | `VaultConfig`, `VaultRegistry` (one vault per entity, TRIEX-160), `OperatorCap`, cap custody, MultiCoin mint/burn, asset id encoding |
+| `upkeep` | `public` | Power actions run as the vault's owner with the custodied cap |
+| `port` | `public` | Player side: move items between their own docked ship and a vault |
 
 ## Key Types
 
 | Type | Module | Description |
 |------|--------|-------------|
-| `VaultAuth` | `receipt` | Witness for StorageUnit extension authorization |
-| `VaultConfig` | `vault` | Shared object binding a StorageUnit to its MultiCoin `CollectionCap` |
+| `VaultConfig` | `vault` | Shared; binds one entity + inventory component to its MultiCoin `CollectionCap` and holds the entity's `AccessCap` |
+| `VaultRegistry` | `vault` | Shared; `VaultConfig` ids are derived from it by entity id, so `vault_address(entity_id)` finds a vault without an indexer |
+| `OperatorCap` | `vault` | Held by the hub operator; replaces "holds the storage unit's OwnerCap" |
 | `PendingVault` | `receipt` | No-ability hot potato holding a new, unshared `VaultConfig` + `Collection`; consumed only by `share_vault` |
-| `Collection` | `multicoin` | Shared object tracking supply per asset type (1:1 with StorageUnit) |
-| `Balance` | `multicoin` | Owned receipt token — splittable, joinable, transferable |
+| `Mint` / `Redeem` | `receipt` | Requirement markers only `receipt` can satisfy; sit in the vault's actions and policy rules |
+| `Collection` | `multicoin` | Shared; supply per asset (one per vault) |
+| `Balance` | `multicoin` | Owned receipt token. `asset_id = (variant_id << 32) \| type_id` |
 
 ## Events
 
 | Event | Emitted When |
 |-------|-------------|
-| `VaultInitializedEvent` | Vault created for a StorageUnit (`initialize_vault` / `new_vault`) |
-| `ReceiptMintedEvent` | Items deposited, receipt issued |
-| `ReceiptRedeemedEvent` | Receipt burned, items withdrawn |
+| `VaultInitializedEvent` | Vault created (`entity_id`, `inventory_id`, `collection_id`, `vault_config_id`, `operator_cap_id`) |
+| `ReceiptMintedEvent` | Item locked, receipt issued (keyed by `entity_id` + `VariantKey`) |
+| `ReceiptRedeemedEvent` | Receipt burned, item freed (keyed by `entity_id` + `VariantKey`) |
 
 ## Deployed Environments
 
-- `testnet_stillness` — original-id `0x134dfa96ad8bc50d4a2055cd78c91e264feb2fe79facf2d030f8bb466a80bb68`, published-at (v2) `0xcfd8ce37426e9ed1578795f538e8e5c6a5275d509c651d96586dfb877998194c` (built on world-contracts main `d33ff23` and multicoin rev `2772c26`). Type tags use the original-id; call v2-only functions (`new_vault`, `share_vault`, `pending_vault_*`) via published-at
+- Cycle 8 (`cycle-8` branch): not deployed. Target is the newly deployed Stillness world.
+- Cycle 7, on `main` only: `testnet_stillness` original-id `0x134dfa96ad8bc50d4a2055cd78c91e264feb2fe79facf2d030f8bb466a80bb68`, published-at (v2) `0xcfd8ce37426e9ed1578795f538e8e5c6a5275d509c651d96586dfb877998194c`, built on world-contracts `d33ff23` and multicoin `2772c26`. Its receipts can't move to cycle 8; they must be redeemed on the cycle-7 deployment.
 
-Note: `tribal_vault` is not currently deployed; all prior environment records (testnet_utopia, testnet_stillness, testnet_wip) were cleared during redeployment.
+Note: `tribal_vault` is not currently deployed.
