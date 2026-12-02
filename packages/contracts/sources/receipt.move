@@ -1,330 +1,350 @@
-/// Vault Receipts extension for StorageUnit — deposit/redeem using MultiCoin-based receipts.
+/// Warehouse receipts on a world-contracts v1 Inventory, under ADR 0007 access control.
 ///
-/// This extension allows players to deposit items into the open inventory and receive
-/// a transferable `multicoin::Balance` (bearer token) representing their deposit.
-/// The balance can be freely transferred, split, joined, sold, or held, and later
-/// redeemed by whoever possesses it to withdraw the deposited items.
+/// Minting a receipt locks items in the vault entity's Inventory, and burning a
+/// receipt is the only way to free them.
 ///
-/// Each StorageUnit gets its own MultiCoin Collection (1:1 mapping), so
-/// `collection_id` identifies the storage unit and `asset_id` maps to `type_id`.
+/// `create_vault` takes the entity's owner cap and, while it still holds it:
+/// - enables two owner actions, `wr_deposit = [Mint, Deposit(C)]` and
+///   `wr_redeem = [Redeem, Withdraw(C)]`;
+/// - sets the entity's access policy so that `CargoIn` on `wr_deposit` needs
+///   `Mint` and `CargoOut` on `wr_redeem` needs `Redeem`. No other cargo
+///   permission gets a rule, no manifest is attached and the entity is not
+///   open, so every other way to move cargo stays owner-only;
+/// - lets anyone refuel (`Refuel` rule is empty; the game sponsor is still
+///   required by the handler);
+/// - parks the cap on the new `VaultConfig`.
 ///
-/// Flow:
-/// 1. SSU owner calls `initialize_vault` to create the Collection + VaultConfig
-///    (or `new_vault` → … → `share_vault` to act on the new VaultConfig in the
-///    same PTB before it is shared)
-/// 2. SSU owner calls `authorize_extension<VaultAuth>` on the StorageUnit
-/// 3. Player calls `deposit_for_receipt` to move items from owned → open inventory
-/// 4. Extension mints a `multicoin::Balance` and returns it to the caller
-/// 5. Receipt holder (anyone) calls `redeem_receipt` to withdraw items
+/// `Mint` and `Redeem` are requirement types only this module can satisfy. The
+/// marker sits in the policy rule as well as in the action, so an admin action
+/// that shadows `wr_redeem` by name still cannot complete a withdrawal.
 ///
-/// Use Cases:
-/// - Escrow services
-/// - Collateralized lending (receipt as collateral)
-/// - Tradeable warehouse receipts on TriexBook MultiCoin pools
-/// - Gift vouchers / claim tickets
-module warehouse_receipts::receipt {
-    use multicoin::multicoin::{Collection, Balance};
-    use sui::event;
-    use warehouse_receipts::vault::{Self, VaultConfig};
-    use world::{access::OwnerCap, character::Character, storage_unit::StorageUnit};
+/// What this cannot stop: the game admin (`revoke_access` + `mint_access`,
+/// `inventory::uninstall` / `migrate`, `entity::delete`), and whoever can
+/// upgrade this package.
+module warehouse_receipts::receipt;
 
-    // === Errors ===
-    #[error(code = 0)]
-    const EStorageUnitMismatch: vector<u8> = b"Receipt belongs to a different storage unit";
-    #[error(code = 1)]
-    const EBatchLengthMismatch: vector<u8> =
-        b"type_ids and quantities vectors must have the same length";
-    #[error(code = 2)]
-    const ENotStorageUnitOwner: vector<u8> = b"OwnerCap does not authorize this storage unit";
+use core::{
+    access,
+    access_cap::{Self, AccessCap, ReturnReceipt},
+    action,
+    entity::Entity,
+    request::Request,
+    requirement::{Self, Requirement}
+};
+use inventory::{inventory::{Self, CargoIn, CargoOut, Inventory}, item::Item};
+use multicoin::multicoin::{Balance, Collection};
+use power::{grid_fuel::Refuel, grid_load};
+use std::{internal, string::{Self, String}};
+use sui::{clock::Clock, event};
+use variant::variant::VariantKey;
+use warehouse_receipts::vault::{Self, OperatorCap, VaultConfig, VaultRegistry};
 
-    // === Structs ===
+// === Errors ===
 
-    /// Witness type for extension authorization
-    public struct VaultAuth has drop {}
+#[error(code = 0)]
+const ENotOwner: vector<u8> = b"AccessCap is not the entity's current cap";
+#[error(code = 1)]
+const ECapNotTransferable: vector<u8> = b"AccessCap must be transferable so the vault can hold it";
+#[error(code = 2)]
+const ENoInventory: vector<u8> = b"Entity has no Inventory at this component id";
+#[error(code = 3)]
+const EWrongEntity: vector<u8> = b"Vault is bound to a different entity";
+#[error(code = 4)]
+const EOwnerActionsExist: vector<u8> =
+    b"Entity already has owner actions; a vault must start with none";
+#[error(code = 5)]
+const EInventoryNotEmpty: vector<u8> = b"Inventory must be empty before it becomes a vault";
+#[error(code = 6)]
+const EPolicyNotClean: vector<u8> = b"Entity must be Owned, closed, with no manifest and no rules";
+#[error(code = 7)]
+const EActionNameTaken: vector<u8> = b"An admin action already uses a vault action name";
 
-    /// A vault created by `new_vault` that the same transaction must share.
-    ///
-    /// `initialize_vault` shares the new `VaultConfig` and `Collection` inside
-    /// the call, and a PTB cannot pass an object shared earlier in the same
-    /// transaction to a later command — so nothing could act on a fresh vault
-    /// (register it with a downstream protocol, say) until a second
-    /// transaction. Holding both objects here lets a downstream *Move*
-    /// function take `&PendingVault` and read them first; a PTB cannot call
-    /// the reference-returning accessors directly. No abilities: the only way
-    /// to consume it is `share_vault`, so a vault can never be left owned,
-    /// wrapped, or dropped half-initialized.
-    public struct PendingVault {
-        config: VaultConfig,
-        collection: Collection,
-    }
+// === Constants ===
 
-    // === Events ===
+const DEPOSIT_ACTION: vector<u8> = b"wr_deposit";
+const REDEEM_ACTION: vector<u8> = b"wr_redeem";
 
-    public struct VaultInitializedEvent has copy, drop {
-        storage_unit_id: ID,
-        collection_id: ID,
-        vault_config_id: ID,
-    }
+// === Structs ===
 
-    public struct ReceiptMintedEvent has copy, drop {
-        storage_unit_id: ID,
-        collection_id: ID,
-        balance_id: ID,
-        type_id: u64,
-        quantity: u64,
-        depositor: address,
-    }
+/// Requirement marker: a receipt is minted for this deposit.
+public struct Mint() has drop;
 
-    public struct ReceiptRedeemedEvent has copy, drop {
-        storage_unit_id: ID,
-        collection_id: ID,
-        balance_id: ID,
-        type_id: u64,
-        quantity: u64,
-        redeemer: address,
-    }
+/// Requirement marker: a receipt is burned for this withdrawal.
+public struct Redeem() has drop;
 
-    // === Public Functions ===
+/// A vault created by `create_vault` that the same transaction must share, so
+/// downstream Move calls (hub operator registration) can read it first.
+public struct PendingVault {
+    config: VaultConfig,
+    collection: Collection,
+}
 
-    /// Initialize the vault for a StorageUnit. Creates the MultiCoin Collection
-    /// and VaultConfig, sharing both. Must be called before deposits.
-    public fun initialize_vault(
-        storage_unit: &StorageUnit,
-        owner_cap: &OwnerCap<StorageUnit>,
-        ctx: &mut TxContext,
-    ) {
-        new_vault(storage_unit, owner_cap, ctx).share_vault();
-    }
+// === Events ===
 
-    /// Create the vault for a StorageUnit without sharing it yet, so later
-    /// commands in the same PTB can pass the `PendingVault` to Move functions
-    /// that read the new `VaultConfig` and `Collection`. The returned
-    /// `PendingVault` must be passed to `share_vault` before the transaction
-    /// ends. Same authorization as `initialize_vault`.
-    ///
-    /// `VaultInitializedEvent` is emitted here rather than at `share_vault`, so
-    /// it precedes any event a downstream registration emits for the same
-    /// vault in the same transaction. The hot potato guarantees the share
-    /// follows; if anything aborts, the event goes with the transaction.
-    public fun new_vault(
-        storage_unit: &StorageUnit,
-        owner_cap: &OwnerCap<StorageUnit>,
-        ctx: &mut TxContext,
-    ): PendingVault {
-        let storage_unit_id = object::id(storage_unit);
-        assert!(world::access::is_authorized(owner_cap, storage_unit_id), ENotStorageUnitOwner);
+public struct VaultInitializedEvent has copy, drop {
+    entity_id: ID,
+    inventory_id: u64,
+    collection_id: ID,
+    vault_config_id: ID,
+    operator_cap_id: ID,
+}
 
-        let (config, collection) = vault::create_vault(storage_unit_id, ctx);
-        event::emit(VaultInitializedEvent {
-            storage_unit_id,
-            collection_id: object::id(&collection),
-            vault_config_id: object::id(&config),
-        });
-        PendingVault { config, collection }
-    }
+public struct ReceiptMintedEvent has copy, drop {
+    entity_id: ID,
+    collection_id: ID,
+    balance_id: ID,
+    asset_id: u64,
+    key: VariantKey,
+    quantity: u64,
+    depositor: address,
+}
 
-    /// The pending vault's config, for Move callers acting on it before it is
-    /// shared. Returns a reference, so it is not callable as a PTB command.
-    public fun pending_vault_config(self: &PendingVault): &VaultConfig {
-        &self.config
-    }
+public struct ReceiptRedeemedEvent has copy, drop {
+    entity_id: ID,
+    collection_id: ID,
+    balance_id: ID,
+    asset_id: u64,
+    key: VariantKey,
+    quantity: u64,
+    redeemer: address,
+}
 
-    /// The pending vault's collection, for Move callers acting on it before it
-    /// is shared. Returns a reference, so it is not callable as a PTB command.
-    public fun pending_vault_collection(self: &PendingVault): &Collection {
-        &self.collection
-    }
+// === Public Functions ===
 
-    /// Share a pending vault's `Collection` and `VaultConfig`, completing
-    /// initialization. (`new_vault` already emitted `VaultInitializedEvent`.)
-    public fun share_vault(self: PendingVault) {
-        let PendingVault { config, collection } = self;
-        transfer::public_share_object(collection);
-        transfer::public_share_object(config);
-    }
+/// Turn `entity` into a receipt vault over its Inventory `inventory_id`, taking
+/// custody of its owner cap. `cap` and `borrowed` come from
+/// `entity::borrow_access` on the owner's Character, where the game parks
+/// structure caps.
+public fun create_vault(
+    registry: &mut VaultRegistry,
+    entity: &mut Entity,
+    cap: AccessCap,
+    borrowed: ReturnReceipt,
+    inventory_id: u64,
+    ctx: &mut TxContext,
+): (PendingVault, OperatorCap) {
+    let (pending, operator) = configure(registry, entity, &cap, inventory_id, ctx);
+    access_cap::transfer_with_receipt(cap, borrowed, pending.config.custody_address());
+    (pending, operator)
+}
 
-    /// Deposit items from player's owned inventory into the extension-controlled
-    /// open inventory and mint a multicoin receipt.
-    /// The receipt is returned to the caller and can be freely traded.
-    public fun deposit_for_receipt<T: key>(
-        storage_unit: &mut StorageUnit,
-        character: &Character,
-        owner_cap: &OwnerCap<T>,
-        vault_config: &VaultConfig,
-        collection: &mut Collection,
-        type_id: u64,
-        quantity: u32,
-        ctx: &mut TxContext,
-    ): Balance {
-        // Withdraw from player's owned inventory
-        let item = storage_unit.withdraw_by_owner(
-            character,
-            owner_cap,
-            type_id,
-            quantity,
-            ctx,
-        );
+/// `create_vault` for an owner cap held directly in the caller's wallet.
+public fun create_vault_with_held_cap(
+    registry: &mut VaultRegistry,
+    entity: &mut Entity,
+    cap: AccessCap,
+    inventory_id: u64,
+    ctx: &mut TxContext,
+): (PendingVault, OperatorCap) {
+    let (pending, operator) = configure(registry, entity, &cap, inventory_id, ctx);
+    access_cap::transfer_access(cap, pending.config.custody_address());
+    (pending, operator)
+}
 
-        // Deposit to open inventory (extension-controlled)
-        storage_unit.deposit_to_open_inventory(
-            character,
-            item,
-            VaultAuth {},
-            ctx,
-        );
+/// Share a pending vault's `Collection` and `VaultConfig`.
+#[allow(lint(share_owned))]
+public fun share_vault(self: PendingVault) {
+    let PendingVault { config, collection } = self;
+    transfer::public_share_object(collection);
+    vault::share(config);
+}
 
-        // Verify vault config matches this storage unit
-        let storage_unit_id = object::id(storage_unit);
-        assert!(vault_config.storage_unit_id() == storage_unit_id, EStorageUnitMismatch);
+public fun pending_vault_config(self: &PendingVault): &VaultConfig { &self.config }
 
-        // Mint multicoin receipt
-        let receipt = vault::mint(
-            vault_config,
-            collection,
-            type_id,
-            quantity as u64,
-            ctx,
-        );
+public fun pending_vault_collection(self: &PendingVault): &Collection { &self.collection }
 
-        event::emit(ReceiptMintedEvent {
-            storage_unit_id,
-            collection_id: vault_config.collection_id(),
-            balance_id: object::id(&receipt),
-            type_id,
-            quantity: quantity as u64,
-            depositor: ctx.sender(),
-        });
+/// Lock `item` in the vault and mint a receipt for exactly its variant and
+/// quantity. `item` must come from an entity docked with the vault.
+public fun deposit_for_receipt(
+    config: &VaultConfig,
+    collection: &mut Collection,
+    entity: &mut Entity,
+    item: Item,
+    clock: &Clock,
+    ctx: &mut TxContext,
+): Balance {
+    assert!(config.entity_id() == entity.id(), EWrongEntity);
+    let key = item.key();
+    let quantity = item.quantity();
 
-        receipt
-    }
+    let mut req = entity.interact(deposit_action(), ctx);
+    pop_mint(&mut req);
+    inventory::deposit(entity, &mut req, item);
+    grid_load::assert_online(entity, &mut req, clock);
+    // `CargoIn` resolves to this action's rule, `[Mint]`.
+    access::resolve(entity, &mut req);
+    pop_mint(&mut req);
+    entity.complete_request(req);
 
-    /// Redeem a receipt to withdraw items from open inventory.
-    /// The receipt (multicoin Balance) is burned upon redemption. Anyone holding the receipt can redeem.
-    /// If `to_ssu_owner` is true, items are deposited into the SSU owner's main inventory slot.
-    /// Otherwise, items are deposited into the redeemer's character owned inventory slot.
-    public fun redeem_receipt(
-        receipt: Balance,
-        storage_unit: &mut StorageUnit,
-        character: &Character,
-        vault_config: &VaultConfig,
-        collection: &mut Collection,
-        to_ssu_owner: bool,
-        ctx: &mut TxContext,
-    ) {
-        let balance_id = object::id(&receipt);
-        let collection_id = receipt.collection_id();
-        let (storage_unit_id, type_id, quantity) = vault::burn(
-            vault_config,
-            collection,
-            receipt,
-            ctx,
-        );
+    let receipt = vault::mint(config, collection, key, quantity, ctx);
+    event::emit(ReceiptMintedEvent {
+        entity_id: entity.id(),
+        collection_id: config.collection_id(),
+        balance_id: object::id(&receipt),
+        asset_id: vault::asset_id(&key),
+        key,
+        quantity,
+        depositor: ctx.sender(),
+    });
+    receipt
+}
 
-        // Verify receipt matches this storage unit
-        assert!(storage_unit_id == object::id(storage_unit), EStorageUnitMismatch);
+/// Burn `receipt` and free exactly its variant and quantity as an `Item`. The
+/// caller must deposit the `Item` into an entity docked with the vault in the
+/// same transaction.
+public fun redeem_receipt(
+    config: &VaultConfig,
+    collection: &mut Collection,
+    entity: &mut Entity,
+    receipt: Balance,
+    clock: &Clock,
+    ctx: &mut TxContext,
+): Item {
+    assert!(config.entity_id() == entity.id(), EWrongEntity);
+    let balance_id = object::id(&receipt);
+    let (key, quantity) = vault::burn(config, collection, receipt, ctx);
 
-        // Withdraw from open inventory
-        let item = storage_unit.withdraw_from_open_inventory<VaultAuth>(
-            character,
-            VaultAuth {},
-            type_id,
-            quantity as u32,
-            ctx,
-        );
+    let mut req = entity.interact(redeem_action(), ctx);
+    pop_redeem(&mut req);
+    let item = inventory::withdraw(entity, &mut req, key, quantity, ctx);
+    grid_load::assert_online(entity, &mut req, clock);
+    // `CargoOut` resolves to this action's rule, `[Redeem]`.
+    access::resolve(entity, &mut req);
+    pop_redeem(&mut req);
+    entity.complete_request(req);
 
-        if (to_ssu_owner) {
-            // Deposit to SSU owner's main inventory (keyed by storage_unit.owner_cap_id)
-            storage_unit.deposit_item<VaultAuth>(character, item, VaultAuth {}, ctx);
-        } else {
-            // Deposit to redeemer's character owned inventory slot
-            storage_unit.deposit_to_owned<VaultAuth>(character, item, VaultAuth {}, ctx);
-        };
+    event::emit(ReceiptRedeemedEvent {
+        entity_id: entity.id(),
+        collection_id: config.collection_id(),
+        balance_id,
+        asset_id: vault::asset_id(&key),
+        key,
+        quantity,
+        redeemer: ctx.sender(),
+    });
+    item
+}
 
-        event::emit(ReceiptRedeemedEvent {
-            storage_unit_id,
-            collection_id,
-            balance_id,
-            type_id,
-            quantity,
-            redeemer: ctx.sender(),
-        });
-    }
+// === View Functions ===
 
-    /// Batch deposit multiple item types in a single transaction.
-    /// Each pair of (type_id, quantity) is deposited and a corresponding receipt is minted.
-    /// Returns a vector of `Balance` receipts, one per deposit.
-    public fun batch_deposit_for_receipt<T: key>(
-        storage_unit: &mut StorageUnit,
-        character: &Character,
-        owner_cap: &OwnerCap<T>,
-        vault_config: &VaultConfig,
-        collection: &mut Collection,
-        type_ids: vector<u64>,
-        quantities: vector<u32>,
-        ctx: &mut TxContext,
-    ): vector<Balance> {
-        let len = type_ids.length();
-        assert!(len == quantities.length(), EBatchLengthMismatch);
+public fun mint_requirement(): Requirement {
+    requirement::from_config(option::none(), Mint())
+}
 
-        let mut receipts = vector[];
-        let mut i = 0;
-        while (i < len) {
-            let receipt = deposit_for_receipt(
-                storage_unit,
-                character,
-                owner_cap,
-                vault_config,
-                collection,
-                type_ids[i],
-                quantities[i],
-                ctx,
-            );
-            receipts.push_back(receipt);
-            i = i + 1;
-        };
+public fun redeem_requirement(): Requirement {
+    requirement::from_config(option::none(), Redeem())
+}
 
-        receipts
-    }
+public fun deposit_action(): String { string::utf8(DEPOSIT_ACTION) }
 
-    /// Batch redeem multiple receipts in a single transaction.
-    /// Each receipt is burned and items are withdrawn from open inventory.
-    /// `to_ssu_owner` controls the deposit destination (see `redeem_receipt`).
-    public fun batch_redeem_receipt(
-        receipts: vector<Balance>,
-        storage_unit: &mut StorageUnit,
-        character: &Character,
-        vault_config: &VaultConfig,
-        collection: &mut Collection,
-        to_ssu_owner: bool,
-        ctx: &mut TxContext,
-    ) {
-        let mut i = 0;
-        let len = receipts.length();
-        let mut receipts = receipts;
-        while (i < len) {
-            let receipt = receipts.pop_back();
-            redeem_receipt(
-                receipt,
-                storage_unit,
-                character,
-                vault_config,
-                collection,
-                to_ssu_owner,
-                ctx,
-            );
-            i = i + 1;
-        };
-        receipts.destroy_empty();
-    }
+public fun redeem_action(): String { string::utf8(REDEEM_ACTION) }
 
-    // === Test Helpers ===
+/// Items of `key` held by the vault's Inventory cover the receipts outstanding for it.
+public fun is_solvent(
+    config: &VaultConfig,
+    collection: &Collection,
+    entity: &Entity,
+    key: VariantKey,
+): bool {
+    assert!(config.entity_id() == entity.id(), EWrongEntity);
+    inventory::balance_of(entity, config.inventory_id(), key)
+        >= vault::total_supply(collection, vault::asset_id(&key))
+}
 
-    #[test_only]
-    public fun vault_initialized_event_for_testing(
-        storage_unit_id: ID,
-        collection_id: ID,
-        vault_config_id: ID,
-    ): VaultInitializedEvent {
-        VaultInitializedEvent { storage_unit_id, collection_id, vault_config_id }
-    }
+// === Private Functions ===
+
+fun configure(
+    registry: &mut VaultRegistry,
+    entity: &mut Entity,
+    cap: &AccessCap,
+    inventory_id: u64,
+    ctx: &mut TxContext,
+): (PendingVault, OperatorCap) {
+    let entity_id = entity.id();
+    assert!(
+        cap.entity() == entity_id && entity.access_cap_id() == option::some(object::id(cap)),
+        ENotOwner,
+    );
+    assert!(cap.is_transferable(), ECapNotTransferable);
+    assert!(entity.has_component_with_type<Inventory>(inventory_id), ENoInventory);
+    // Anything already in the Inventory would be stranded: nothing redeems it.
+    assert!(inventory::inventory(entity, inventory_id).used() == 0, EInventoryNotEmpty);
+    // The policy is what keeps every other cargo path owner-only.
+    let policy = entity.policy();
+    assert!(
+        policy.is_owned() && !policy.open() && policy.manifest().is_none()
+            && policy.rules().is_empty(),
+        EPolicyNotClean,
+    );
+    assert!(entity.owner_action_names().is_empty(), EOwnerActionsExist);
+    assert!(
+        !entity.has_admin_action(deposit_action()) && !entity.has_admin_action(redeem_action()),
+        EActionNameTaken,
+    );
+
+    let (config, collection, operator) = vault::create(
+        registry,
+        entity_id,
+        entity.key().tenant(),
+        inventory_id,
+        object::id(cap),
+        ctx,
+    );
+
+    let any = option::none();
+    let deposit = action::new(vector[
+        mint_requirement(),
+        inventory::deposit_requirement(inventory_id, any, any, any, any),
+    ]);
+    let req = entity.enable_action(deposit_action(), deposit, ctx);
+    finish_as_owner(entity, req, cap);
+
+    let redeem = action::new(vector[
+        redeem_requirement(),
+        inventory::withdraw_requirement(inventory_id, any, any, any, any),
+    ]);
+    let req = entity.enable_action(redeem_action(), redeem, ctx);
+    finish_as_owner(entity, req, cap);
+
+    let req = access::set_rule<CargoIn>(
+        entity,
+        option::some(deposit_action()),
+        vector[mint_requirement()],
+        ctx,
+    );
+    finish_as_owner(entity, req, cap);
+    let req = access::set_rule<CargoOut>(
+        entity,
+        option::some(redeem_action()),
+        vector[redeem_requirement()],
+        ctx,
+    );
+    finish_as_owner(entity, req, cap);
+    // Anyone may refuel, so receipt holders can keep a neglected vault alive.
+    let req = access::set_rule<Refuel>(entity, option::none(), vector[], ctx);
+    finish_as_owner(entity, req, cap);
+
+    event::emit(VaultInitializedEvent {
+        entity_id,
+        inventory_id,
+        collection_id: config.collection_id(),
+        vault_config_id: object::id(&config),
+        operator_cap_id: object::id(&operator),
+    });
+    (PendingVault { config, collection }, operator)
+}
+
+fun finish_as_owner(entity: &mut Entity, mut req: Request, cap: &AccessCap) {
+    entity.verify_owner(&mut req, cap);
+    entity.complete_request(req);
+}
+
+fun pop_mint(req: &mut Request) {
+    let (_requirement, frame) = req.take_next(internal::permit<Mint>());
+    frame.destroy_empty_frame();
+}
+
+fun pop_redeem(req: &mut Request) {
+    let (_requirement, frame) = req.take_next(internal::permit<Redeem>());
+    frame.destroy_empty_frame();
 }

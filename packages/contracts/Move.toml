@@ -3,15 +3,29 @@ name = "warehouse_receipts"
 version = "0.0.1"
 edition = "2024"
 
+# Cycle 8: world-contracts v1 (Entity / Component) with ADR 0007 access control.
+# Pinned to evefrontier/world-contracts main @ a418f6a (the #336 merge). No env
+# has a world with ADR 0007 published yet (`test` 1.1.20 predates it); re-pin
+# to the main commit the cycle-8 world is published from.
 [dependencies]
-world = { git = "https://github.com/evefrontier/world-contracts.git", subdir = "contracts/world", rev = "d33ff232bd3878e8f9ad0721e18564b21facc925" }
+core = { git = "https://github.com/evefrontier/world-contracts.git", subdir = "contracts/core", rev = "a418f6a8069986231b1a2ca24a4bb3953265bec4" }
+inventory = { git = "https://github.com/evefrontier/world-contracts.git", subdir = "contracts/inventory", rev = "a418f6a8069986231b1a2ca24a4bb3953265bec4" }
+power = { git = "https://github.com/evefrontier/world-contracts.git", subdir = "contracts/power", rev = "a418f6a8069986231b1a2ca24a4bb3953265bec4" }
+variant = { git = "https://github.com/evefrontier/world-contracts.git", subdir = "contracts/variant", rev = "a418f6a8069986231b1a2ca24a4bb3953265bec4" }
 multicoin = { git = "https://github.com/Algorithmic-Warfare/multicoin", subdir = "packages/multicoin", rev = "2772c26d24c02671726d39f167b8f772777875d9" }
 
+# Same env names as world-contracts (all on Sui testnet).
 [environments]
-testnet_utopia = "4c78adac"
-testnet_stillness = "4c78adac"
-testnet_wip = "4c78adac"
+dev = "4c78adac"
+test = "4c78adac"
+uat = "4c78adac"
 
-[dep-replacements.testnet_wip]
+# multicoin only declares the cycle-7 env names.
+[dep-replacements.dev]
 multicoin = { use-environment = "testnet_stillness" }
-world  = { use-environment = "testnet_stillness" }
+
+[dep-replacements.test]
+multicoin = { use-environment = "testnet_stillness" }
+
+[dep-replacements.uat]
+multicoin = { use-environment = "testnet_stillness" }
