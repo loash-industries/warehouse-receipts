@@ -638,7 +638,7 @@ fun anyone_can_refuel_a_vault() {
     let acl = take_acl(&scenario);
     let fuel = ts::take_immutable_by_id<Variant>(&scenario, fuel_id);
     let clock = clock::create_for_testing(scenario.ctx());
-    let before = power_grid::power_grid(&hub).online_fuel().quantity();
+    let before = power_grid::fuel_bay_state(&hub, FUEL_BAY_ID).fuel().quantity();
     let mut req = hub.interact(string::utf8(b"deposit_fuel"), scenario.ctx());
     grid_fuel::deposit_fuel(
         &mut hub,
@@ -651,9 +651,8 @@ fun anyone_can_refuel_a_vault() {
     access::resolve(&hub, &mut req);
     admin_service::verify_sponsor(&mut req, &acl, scenario.ctx());
     hub.complete_request(req);
-    assert!(
-        power_grid::power_grid(&hub).online_fuel().quantity() == before + 50 * grid_scenario::kg(),
-    );
+    let after = power_grid::fuel_bay_state(&hub, FUEL_BAY_ID).fuel().quantity();
+    assert!(after == before + 50 * grid_scenario::kg());
     clock.destroy_for_testing();
     ts::return_immutable(fuel);
     ts::return_shared(acl);
