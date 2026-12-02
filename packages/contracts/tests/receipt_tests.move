@@ -1,4 +1,4 @@
-/// Spike tests: warehouse receipts against world-contracts PR #336.
+/// Warehouse receipts against world-contracts v1 with ADR 0007 access control.
 ///
 /// The world is set up the way the game server sets it up on the `dev`
 /// deployment: power and bridge actions are ADMIN actions, structures have no

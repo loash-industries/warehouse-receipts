@@ -15,7 +15,7 @@ SUI Move package for EVE Frontier that turns items locked in a hub structure's i
 ## Architecture
 
 - **Framework**: SUI Move (edition 2024)
-- **Dependencies**: world-contracts v1 `core`, `inventory`, `power`, `variant` (EVE Frontier; pinned to evefrontier/world-contracts PR #336 @ `7593c24` until it merges), `multicoin` (Algorithmic-Warfare, mapped across envs with `[dep-replacements]`)
+- **Dependencies**: world-contracts v1 `core`, `inventory`, `power`, `variant` (EVE Frontier; pinned to evefrontier/world-contracts main @ `a418f6a`, the ADR 0007 merge; re-pin to the commit the cycle-8 world is published from), `multicoin` (Algorithmic-Warfare, mapped across envs with `[dep-replacements]`)
 - **Packages**: `warehouse_receipts` (main, cycle 8), `tribal_vault` (cycle-7 tribal variant on the old `world` package, not deployed)
 - **Build**: `sui move test --build-env test` (environments `dev`, `test`, `uat`, matching world-contracts)
 - **Trust that remains**: the game admin (can re-mint the structure's cap, uninstall or migrate the inventory, delete the entity) and whoever can upgrade this package. A vault must never get a main manifest or the open switch: both would let others bridge its items out to the game.
