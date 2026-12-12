@@ -1,7 +1,9 @@
 /// Warehouse receipts on a world-contracts v1 Inventory, under ADR 0007 access control.
 ///
 /// Minting a receipt locks items in the vault entity's Inventory, and burning a
-/// receipt is the only way to free them.
+/// receipt is the only way to free them. A receipt is a bearer claim on exactly
+/// its amount: one unit is 0.0001 kg of a mass item or one unit item (see
+/// `vault`), and whoever holds it can redeem it.
 ///
 /// `create_vault` takes the entity's owner cap and, while it still holds it:
 /// - enables two owner actions, `wr_deposit = [Mint, Deposit(C)]` and
@@ -89,6 +91,9 @@ public struct VaultInitializedEvent has copy, drop {
     operator_cap_id: ID,
 }
 
+/// `quantity` is the item's base units (1e-9 kg for mass); `amount` is the
+/// receipt units minted (`quantity / unit`); `decimals` is the receipt's display
+/// decimals (4 for mass, 0 for unit items).
 public struct ReceiptMintedEvent has copy, drop {
     entity_id: ID,
     collection_id: ID,
@@ -96,9 +101,12 @@ public struct ReceiptMintedEvent has copy, drop {
     asset_id: u64,
     key: VariantKey,
     quantity: u64,
+    amount: u64,
+    decimals: u8,
     depositor: address,
 }
 
+/// Fields as in `ReceiptMintedEvent`, for the receipt units burned.
 public struct ReceiptRedeemedEvent has copy, drop {
     entity_id: ID,
     collection_id: ID,
@@ -106,6 +114,8 @@ public struct ReceiptRedeemedEvent has copy, drop {
     asset_id: u64,
     key: VariantKey,
     quantity: u64,
+    amount: u64,
+    decimals: u8,
     redeemer: address,
 }
 
@@ -154,9 +164,9 @@ public fun pending_vault_config(self: &PendingVault): &VaultConfig { &self.confi
 public fun pending_vault_collection(self: &PendingVault): &Collection { &self.collection }
 
 /// Lock `item` in the vault and mint a receipt for exactly its variant and
-/// quantity. `item` must come from an entity docked with the vault.
+/// quantity, in receipt units. `item` must come from an entity docked with the vault.
 public fun deposit_for_receipt(
-    config: &VaultConfig,
+    config: &mut VaultConfig,
     collection: &mut Collection,
     entity: &mut Entity,
     item: Item,
@@ -166,6 +176,7 @@ public fun deposit_for_receipt(
     assert!(config.entity_id() == entity.id(), EWrongEntity);
     let key = item.key();
     let quantity = item.quantity();
+    let decimals = item.decimals();
 
     let mut req = entity.interact(deposit_action(), ctx);
     pop_mint(&mut req);
@@ -176,7 +187,7 @@ public fun deposit_for_receipt(
     pop_mint(&mut req);
     entity.complete_request(req);
 
-    let receipt = vault::mint(config, collection, key, quantity, ctx);
+    let receipt = vault::mint(config, collection, key, quantity, decimals, ctx);
     event::emit(ReceiptMintedEvent {
         entity_id: entity.id(),
         collection_id: config.collection_id(),
@@ -184,14 +195,18 @@ public fun deposit_for_receipt(
         asset_id: vault::asset_id(&key),
         key,
         quantity,
+        amount: receipt.value(),
+        decimals: vault::receipt_decimals_for(decimals),
         depositor: ctx.sender(),
     });
     receipt
 }
 
-/// Burn `receipt` and free exactly its variant and quantity as an `Item`. The
+/// Burn `receipt` and free exactly the items it stands for as an `Item`. The
 /// caller must deposit the `Item` into an entity docked with the vault in the
-/// same transaction.
+/// same transaction. For a mass item the world refuses (`item::EBelowMinimum`)
+/// a receipt under 0.01 kg (100 units), and (`item::ERemainderBelowMinimum`) one
+/// that would leave between 0 and 0.01 kg in the vault: join receipts first.
 public fun redeem_receipt(
     config: &VaultConfig,
     collection: &mut Collection,
@@ -202,7 +217,7 @@ public fun redeem_receipt(
 ): Item {
     assert!(config.entity_id() == entity.id(), EWrongEntity);
     let balance_id = object::id(&receipt);
-    let (key, quantity) = vault::burn(config, collection, receipt, ctx);
+    let (key, quantity, amount) = vault::burn(config, collection, receipt, ctx);
 
     let mut req = entity.interact(redeem_action(), ctx);
     pop_redeem(&mut req);
@@ -220,6 +235,8 @@ public fun redeem_receipt(
         asset_id: vault::asset_id(&key),
         key,
         quantity,
+        amount,
+        decimals: vault::receipt_decimals_for(item.decimals()),
         redeemer: ctx.sender(),
     });
     item
@@ -247,8 +264,12 @@ public fun is_solvent(
     key: VariantKey,
 ): bool {
     assert!(config.entity_id() == entity.id(), EWrongEntity);
-    inventory::balance_of(entity, config.inventory_id(), key)
-        >= vault::total_supply(collection, vault::asset_id(&key))
+    let asset_id = vault::asset_id(&key);
+    let outstanding = vault::total_supply(collection, asset_id);
+    if (outstanding == 0) return true;
+    // In u128: an insolvent vault's receipts could claim more than a u64 of base units.
+    let held = inventory::balance_of(entity, config.inventory_id(), key) as u128;
+    held >= (outstanding as u128) * (config.receipt_unit(asset_id) as u128)
 }
 
 // === Private Functions ===

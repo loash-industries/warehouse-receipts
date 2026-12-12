@@ -19,9 +19,10 @@ use warehouse_receipts::{receipt, vault::VaultConfig};
 // === Public Functions ===
 
 /// Ship cargo to receipt: withdraw `quantity` of `asset_id` from the caller's
-/// docked `ship` and lock it in the vault.
+/// docked `ship` and lock it in the vault. `quantity` is in the item's base
+/// units (1e-9 kg for mass); the receipt is in receipt units (see `vault`).
 public fun check_in(
-    config: &VaultConfig,
+    config: &mut VaultConfig,
     collection: &mut Collection,
     hub: &mut Entity,
     ship: &mut Entity,

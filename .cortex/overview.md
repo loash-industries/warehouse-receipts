@@ -39,15 +39,19 @@ SUI Move package for EVE Frontier that turns items locked in a hub structure's i
 | `PendingVault` | `receipt` | No-ability hot potato holding a new, unshared `VaultConfig` + `Collection`; consumed only by `share_vault` |
 | `Mint` / `Redeem` | `receipt` | Requirement markers only `receipt` can satisfy; sit in the vault's actions and policy rules |
 | `Collection` | `multicoin` | Shared; supply per asset (one per vault) |
-| `Balance` | `multicoin` | Owned receipt token. `asset_id = (variant_id << 32) \| type_id` |
+| `Balance` | `multicoin` | Owned bearer receipt token. `asset_id = (variant_id << 32) \| type_id`; amount in receipt units (see Receipts) |
 
 ## Events
 
 | Event | Emitted When |
 |-------|-------------|
 | `VaultInitializedEvent` | Vault created (`entity_id`, `inventory_id`, `collection_id`, `vault_config_id`, `operator_cap_id`) |
-| `ReceiptMintedEvent` | Item locked, receipt issued (keyed by `entity_id` + `VariantKey`) |
-| `ReceiptRedeemedEvent` | Receipt burned, item freed (keyed by `entity_id` + `VariantKey`) |
+| `ReceiptMintedEvent` | Item locked, receipt issued (keyed by `entity_id` + `VariantKey`; `quantity` in item base units, `amount` in receipt units, receipt `decimals`) |
+| `ReceiptRedeemedEvent` | Receipt burned, item freed (keyed by `entity_id` + `VariantKey`; same `quantity` / `amount` / `decimals` fields) |
+
+## Receipts
+
+Receipts are exact 1:1 bearer tokens: one receipt unit is 0.0001 kg of a mass item (10^(decimals−4) base units) or one unit item. The vault records each asset's item decimals on first deposit (a `DecimalsKey` dynamic field on `VaultConfig`) so redeem converts back exactly. There is no reserve: the world's 0.01 kg minimum (ADR 0006) still applies, so last holders join receipts to redeem.
 
 ## Deployed Environments
 

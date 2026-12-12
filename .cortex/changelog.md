@@ -1,3 +1,7 @@
+## 2026-12-12 — make receipts exact 1:1 bearer tokens
+
+One receipt unit now equals 0.0001 kg of a mass item (10^(decimals−4) base units) or one unit item. `vault.move` records each asset's item decimals on first deposit as a `DecimalsKey` dynamic field on `VaultConfig`, so `receipt.move` redeem converts back exactly; `deposit_for_receipt` and `port::check_in` now take `&mut VaultConfig`, `ReceiptMintedEvent`/`RedeemedEvent` carry `amount` and `decimals`, and `is_solvent` scales receipts to base units. There is no reserve: the world's 0.01 kg minimum (ADR 0006) still applies, so last holders must join receipts to redeem. Added four mass-item tests in `receipt_tests.move`.
+
 ## 2026-12-02 — re-pin world-contracts to the merged ADR 0007 (a418f6a)
 
 world-contracts PR #336 merged to main as `a418f6a`; the core/inventory/power/variant git deps now pin it instead of the PR tip `7593c24`. The merged changes (`access_cap::release` renamed `transfer_from`, `abandon` drops the owner, rules capped at 100, manifest requirements reserved like access ones) touch no API this package uses; all 9 tests pass unchanged. No env has a world with ADR 0007 published yet, so the package can't be published until the cycle-8 world is.
