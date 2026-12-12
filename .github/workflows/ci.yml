@@ -13,21 +13,24 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install Homebrew
+      # Pinned: Homebrew's latest (1.85.2) fails anyone_can_refuel_a_vault, which
+      # passes on 1.81.0. world-contracts itself builds with testnet-v1.78.0.
+      - name: Install Sui (pinned)
+        env:
+          SUI_VERSION: testnet-v1.81.0
         run: |
-          /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-          echo "/home/linuxbrew/.linuxbrew/bin" >> $GITHUB_PATH
-      - name: Install Sui using Homebrew
-        run: /home/linuxbrew/.linuxbrew/bin/brew install sui
+          mkdir -p "$HOME/sui"
+          curl -fsSL "https://github.com/MystenLabs/sui/releases/download/${SUI_VERSION}/sui-${SUI_VERSION}-ubuntu-x86_64.tgz" | tar xz -C "$HOME/sui"
+          echo "$HOME/sui" >> "$GITHUB_PATH"
       - name: setup sui config for localnet
         run: |
           sui client active-env || sui client switch --env localnet
       - name: Show Sui version
         run: sui --version || true
       - name: Build
-        run: cd packages/contracts && sui move build
+        run: cd packages/contracts && sui move build --build-env test
       - name: Test
-        run: cd packages/contracts && sui move test
+        run: cd packages/contracts && sui move test --build-env test
   
   move-formatter:
     name: Check Move files formatting
